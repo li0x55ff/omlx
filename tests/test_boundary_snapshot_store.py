@@ -6,10 +6,13 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
+
+import omlx.cache.boundary_snapshot_store as bss_mod
+import omlx.cache.paged_ssd_cache as ssd_mod
 
 # MLX may not be available in CI — tests skip gracefully.
 try:
@@ -332,7 +335,7 @@ class TestBoundarySnapshotSSDStore:
         original_write = mod._write_safetensors_no_mx
         promoted: list[Path | None] = []
 
-        def promote_earlier_boundaries_first(path, tensors_raw, metadata):
+        def promote_earlier_boundaries_first(path, tensors_raw, metadata, **kwargs):
             # The writer has just created the request directory and is about
             # to stage the last boundary; the store thread promotes the two
             # earlier boundaries at exactly that moment.
@@ -343,7 +346,7 @@ class TestBoundarySnapshotSSDStore:
                 promoted.append(
                     self.store.take_staged_file(request_id, 2048, timeout_s=5.0)
                 )
-            return original_write(path, tensors_raw, metadata)
+            return original_write(path, tensors_raw, metadata, **kwargs)
 
         with patch.object(
             mod,
@@ -406,6 +409,49 @@ class TestBoundarySnapshotSSDStore:
         assert detached_path is not None
         assert detached_path.parent == self.store._snapshot_root / "_promote"
         assert detached_path.read_bytes() == b"checkpoint"
+
+    def test_ephemeral_save_defers_fsync_until_promotion(self):
+        fsync_calls: list[int] = []
+        real_fsync = os.fsync
+
+        def spy_fsync(fd: int) -> None:
+            fsync_calls.append(fd)
+            real_fsync(fd)
+
+        with (
+            patch.object(ssd_mod.os, "fsync", side_effect=spy_fsync),
+            patch.object(bss_mod.os, "fsync", side_effect=spy_fsync),
+        ):
+            assert self.store.save(
+                "req-fsync", 1024, [MagicMock()], _mock_extract_cache_states
+            )
+            assert self.store.save(
+                "req-fsync", 2048, [MagicMock()], _mock_extract_cache_states
+            )
+            with self.store._pending_cond:
+                assert self.store._pending_cond.wait_for(
+                    lambda: not self.store._pending_writes, timeout=5.0
+                )
+
+            assert len(fsync_calls) == 0
+            loaded = self.store.load("req-fsync", 2048)
+            assert loaded is not None
+            assert len(loaded) == 4
+
+            staged = self.store.take_staged_file("req-fsync", 1024, timeout_s=5.0)
+            assert staged is not None and staged.is_file()
+            assert len(fsync_calls) == 1
+            promoted = self.store.load_file(staged)
+            assert promoted is not None
+            assert len(promoted) == 4
+
+        def fail_fsync(_fd: int) -> None:
+            raise OSError("I/O error")
+
+        with patch.object(bss_mod.os, "fsync", side_effect=fail_fsync):
+            assert self.store.take_staged_file("req-fsync", 2048, keep=True) is None
+        promote_dir = self.base_dir / "_boundary_snapshots" / "_promote"
+        assert list(promote_dir.glob("*.safetensors")) == [staged]
 
     def test_load_from_disk_after_pending_writes_cleared(self):
         """After background writer completes, load should read from disk."""

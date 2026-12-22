@@ -2552,6 +2552,12 @@ class TestAsyncBackgroundWrite:
 
         assert len(calls) == 1
 
+        ephemeral_path = str(tmp_path / "ephemeral.safetensors")
+        with patch.object(ssd_mod.os, "fsync", spy_fsync):
+            _write_safetensors_no_mx(ephemeral_path, tensors_raw, fsync=False)
+
+        assert len(calls) == 1
+
     def test_fsync_parent_dir_fsyncs_the_directory(self, tmp_path):
         """F1: renaming a file into place doesn't guarantee the directory
         entry itself survives a crash until the containing directory is

@@ -36,7 +36,6 @@ from .paged_ssd_cache import (
     HAS_MLX,
     _encode_shape,
     _extract_tensor_bytes,
-    _fsync_parent_dir,
     _has_zero_dim,
     _restore_tensor_from_bytes,
     _unique_tmp_path,
@@ -565,6 +564,13 @@ class BoundarySnapshotSSDStore:
                     shutil.copyfile(file_path, detached_path)
             else:
                 os.replace(file_path, detached_path)
+            # Staging writes skip fsync; flush data pages before the caller
+            # atomically renames this file into the persistent sidecar dir.
+            fd = os.open(detached_path, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
             # Do not tidy the (possibly empty) request directory here. The
             # writer thread creates it with ``mkdir(exist_ok=True)`` and only
             # then writes the staging file for a later boundary; an ``rmdir``
@@ -1012,7 +1018,9 @@ class BoundarySnapshotSSDStore:
                         file_path,
                     )
                     return False
-                _write_safetensors_no_mx(str(temp_path), tensors_raw, metadata)
+                _write_safetensors_no_mx(
+                    str(temp_path), tensors_raw, metadata, fsync=False
+                )
                 if self._is_cancelled(pw_key[0]):
                     with suppress(OSError):
                         temp_path.unlink()
@@ -1030,7 +1038,6 @@ class BoundarySnapshotSSDStore:
                     )
                     return False
                 os.replace(str(temp_path), str(file_path))
-                _fsync_parent_dir(file_path)
                 wrote_file = True
                 if self._is_cancelled(pw_key[0]):
                     with suppress(OSError):
@@ -1160,7 +1167,7 @@ class BoundarySnapshotSSDStore:
                     file_path,
                 )
                 return
-            _write_safetensors_no_mx(str(temp_path), tensors_raw, metadata)
+            _write_safetensors_no_mx(str(temp_path), tensors_raw, metadata, fsync=False)
 
             # Request may have been cleaned up while serializing.
             if self._is_cancelled(pw_key[0]):
@@ -1185,7 +1192,6 @@ class BoundarySnapshotSSDStore:
                 )
                 return
             os.rename(str(temp_path), str(file_path))
-            _fsync_parent_dir(file_path)
 
             # Cleanup may race with a queued write; remove any late file.
             if self._is_cancelled(pw_key[0]):

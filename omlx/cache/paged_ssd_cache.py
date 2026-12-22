@@ -1080,6 +1080,8 @@ def _write_safetensors_no_mx(
     path: str,
     tensors_raw: dict[str, tuple[bytes, str, list[int]]],
     metadata: dict[str, str] | None = None,
+    *,
+    fsync: bool = True,
 ) -> int:
     """Write a safetensors file without any mx/Metal API calls.
 
@@ -1095,6 +1097,7 @@ def _write_safetensors_no_mx(
         path: Output file path (must include .safetensors extension).
         tensors_raw: Dict of {name: (raw_bytes, dtype_str, shape)}.
         metadata: Optional string-to-string metadata dict.
+        fsync: Flush file data to disk before closing.
 
     Returns:
         Total file size in bytes.
@@ -1126,15 +1129,11 @@ def _write_safetensors_no_mx(
         f.write(header_json)
         for d in all_data:
             f.write(d)
-        # Durable before any caller renames this file into place (all four
-        # call sites across paged_ssd_cache.py and boundary_snapshot_store.py
-        # write to a *_tmp.safetensors path and rename/replace it into the
-        # final name right after this returns). Without this, a crash or
-        # power loss between close() and the rename can leave the temp file's
-        # data only in the OS page cache -- the rename still lands, but the
-        # file it points at can read back as truncated/zero-filled garbage.
-        f.flush()
-        os.fsync(f.fileno())
+        if fsync:
+            # Flush data before renaming into a persistent cache path so a
+            # crash after rename cannot leave a zero-filled file.
+            f.flush()
+            os.fsync(f.fileno())
 
     return 8 + len(header_json) + offset
 
